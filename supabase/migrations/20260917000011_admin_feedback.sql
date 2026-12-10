@@ -1,0 +1,64 @@
+create or replace function public.submit_admin_feedback(
+  p_marker_id uuid,
+  p_voter_key text,
+  p_feedback_exists boolean,
+  p_is_member boolean,
+  p_distance_m real,
+  p_accuracy_m real,
+  p_ip_hash text default null
+)
+returns table (marker_status public.marker_status, yes_count integer, no_count integer, changed boolean)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_marker public.markers%rowtype;
+  v_previous_status public.marker_status;
+  v_min_feedback integer := (select value::integer from public.app_settings where key = 'MIN_FEEDBACK');
+  v_confirm_ratio numeric := (select value::numeric from public.app_settings where key = 'CONFIRM_RATIO');
+  v_remove_ratio numeric := (select value::numeric from public.app_settings where key = 'REMOVE_RATIO');
+  v_recent_window integer := (select value::integer from public.app_settings where key = 'RECENT_WINDOW');
+  v_total integer;
+  v_yes integer;
+  v_recent_total integer;
+  v_recent_yes integer;
+  v_new_status public.marker_status;
+begin
+  select * into v_marker from public.markers where id = p_marker_id for update;
+  if not found then raise exception using errcode = 'P0002', message = 'MARKER_NOT_FOUND'; end if;
+  if v_marker.status = 'removed' then raise exception using errcode = 'P0001', message = 'MARKER_REMOVED'; end if;
+
+  insert into public.feedbacks (marker_id, voter_key, is_member, exists, distance_m, accuracy_m, ip_hash)
+  values (p_marker_id, p_voter_key, p_is_member, p_feedback_exists, p_distance_m, p_accuracy_m, p_ip_hash);
+  if p_feedback_exists then update public.users set experience_points = experience_points + 20 where id = v_marker.created_by; end if;
+
+  select count(*)::integer, count(*) filter (where exists)::integer into v_total, v_yes
+  from public.feedbacks where marker_id = p_marker_id and is_valid;
+  v_previous_status := v_marker.status;
+  v_new_status := v_marker.status;
+
+  if v_marker.status = 'pending' and v_total >= v_min_feedback then
+    if v_yes::numeric / v_total >= v_confirm_ratio then v_new_status := 'confirmed'; else v_new_status := 'removed'; end if;
+  elsif v_marker.status = 'confirmed' then
+    select count(*)::integer, count(*) filter (where exists)::integer into v_recent_total, v_recent_yes
+    from (select exists from public.feedbacks where marker_id = p_marker_id and is_valid order by created_at desc limit v_recent_window) recent;
+    if v_recent_total >= v_recent_window and v_recent_yes::numeric / v_recent_total < v_remove_ratio then v_new_status := 'removed'; end if;
+  end if;
+
+  update public.markers
+  set status = v_new_status, yes_count = v_yes, no_count = v_total - v_yes,
+      recent_yes_ratio = case when v_marker.status = 'confirmed' and v_recent_total >= v_recent_window then v_recent_yes::numeric / v_recent_total else recent_yes_ratio end,
+      last_feedback_at = now(),
+      confirmed_at = case when v_new_status = 'confirmed' and confirmed_at is null then now() else confirmed_at end,
+      removed_at = case when v_new_status = 'removed' and removed_at is null then now() else removed_at end,
+      removed_reason = case when v_new_status = 'removed' then 'ratio'::public.marker_removed_reason else removed_reason end,
+      updated_at = now()
+  where id = p_marker_id;
+  if v_new_status <> v_previous_status then
+    insert into public.marker_status_logs (marker_id, from_status, to_status, reason, yes_count, no_count)
+    values (p_marker_id, v_previous_status, v_new_status, case when v_new_status = 'confirmed' then 'confirm_ratio' else 'remove_ratio' end, v_yes, v_total - v_yes);
+  end if;
+  return query select v_new_status, v_yes, v_total - v_yes, v_new_status <> v_previous_status;
+end;
+$$;
